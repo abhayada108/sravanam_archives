@@ -56,18 +56,36 @@ def file_md5(path: Path) -> str:
     return h.hexdigest()
 
 
+class HttpStatusError(RuntimeError):
+    def __init__(self, url: str, status: int, message: str = "") -> None:
+        self.url = url
+        self.status = status
+        super().__init__(message or f"GET failed for {url}: HTTP {status}")
+
+
 def run_curl_text(url: str, timeout: int = 45, retries: int = 4) -> str:
     last_err = ""
+    marker = "\n__HTTP_CODE__:"
     for attempt in range(retries):
         proc = subprocess.run(
-            ["curl", "-sL", "--fail", "--max-time", str(timeout), url],
+            ["curl", "-sL", "--max-time", str(timeout), "-w", f"{marker}%{{http_code}}", url],
             capture_output=True,
             text=True,
             timeout=timeout + 10,
         )
-        if proc.returncode == 0:
-            return proc.stdout
-        last_err = proc.stderr.strip() or f"curl exit {proc.returncode}"
+        if proc.returncode == 0 and marker in proc.stdout:
+            body, code_str = proc.stdout.rsplit(marker, 1)
+            try:
+                status = int(code_str.strip())
+            except ValueError:
+                status = 0
+            if 200 <= status < 300:
+                return body
+            if status in (404, 410):
+                raise HttpStatusError(url, status)
+            last_err = f"HTTP {status}"
+        else:
+            last_err = proc.stderr.strip() or f"curl exit {proc.returncode}"
         time.sleep(1.0 * (attempt + 1))
     raise RuntimeError(f"GET failed for {url}: {last_err}")
 
@@ -362,7 +380,18 @@ def build_jps_archives_catalog(
             ikey, dpath, ttl, slg = entry
             if STOP_REQUESTED:
                 return None
-            detail_html = run_curl_text(f"{JPS_BASE}{dpath}", timeout=45)
+            try:
+                detail_html = run_curl_text(f"{JPS_BASE}{dpath}", timeout=45)
+            except HttpStatusError as exc:
+                if exc.status in (404, 410):
+                    return {
+                        "item_key": ikey,
+                        "kind": "dead_link",
+                        "status": exc.status,
+                        "detail_url": f"{JPS_BASE}{dpath}",
+                        "title": ttl,
+                    }
+                raise
             sc2_m = re.search(r"api\.soundcloud\.com/tracks/(\d+)", detail_html)
             if sc2_m:
                 tid = sc2_m.group(1)
@@ -400,6 +429,15 @@ def build_jps_archives_catalog(
                     seen_keys.add(ikey)
                     if res["kind"] == "no_audio":
                         cat["skipped_no_audio"] += 1
+                    elif res["kind"] == "dead_link":
+                        cat["skipped_no_audio"] += 1
+                        cat.setdefault("skipped_dead_links", []).append({
+                            "item_key": ikey,
+                            "status": res["status"],
+                            "detail_url": res["detail_url"],
+                            "title": res["title"],
+                        })
+                        log(f"[catalog] SKIP HTTP {res['status']} dead detail link: {res['detail_url']} ({res['title']})")
                     else:
                         cat["items"].append(res)
 
