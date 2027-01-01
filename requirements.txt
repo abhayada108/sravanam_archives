@@ -1,0 +1,19 @@
+# sravanam_archives — Requirements
+#
+# Python packages: NONE (Python 3.10+ standard library only).
+# No `pip install` is needed.
+#
+# Required system CLI tools (install via your OS package manager):
+#   - python3 (>= 3.10)   — downloader, organizer, progress bars, HTML builder
+#   - curl                — resumable downloads & Yandex/IDT/JPS HTTP requests
+#   - yt-dlp              — SoundCloud & YouTube extraction for JPS Archives
+#   - ffmpeg              — audio extraction (yt-dlp) & lossless ID3v2.3 tagging
+#   - rsync               — safe offload of completed chunks to external drives
+#
+# Quick check:
+#   which python3 curl yt-dlp ffmpeg rsync
+#
+# Ubuntu / Debian example:
+#   sudo apt update && sudo apt install -y python3 curl ffmpeg rsync
+#   # Install latest yt-dlp (recommended over older distro packages):
+#   python3 -m pip install -U --user yt-dlp   # or download binary from yt-dlp releases

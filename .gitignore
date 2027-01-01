@@ -1,0 +1,35 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Local download state, ledger, catalogs & logs (never delete locally!)
+state/
+logs/
+TODO.md
+
+# Audio staging & generated standalone archives
+staging/
+ARCHIVE/
+SRILA_PRABHUPADA_ARCHIVE/
+JAYAPATAKA_SWAMI_ARCHIVE/
+NOD lectures/
+heard_log.json
+*.mp3
+*.m4a
+*.wav
+*.flac
+*.ogg
+*.opus
+*.part
+*.tmp
+*.tagtmp.mp3
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.env
+*.swp
+*~
