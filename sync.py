@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from dl_lib.progress import render_status_dashboard
-from dl_lib.sources import fetch_milestone
+from dl_lib.sources import fetch_milestone, retry_all_failures
 from dl_lib.state import ArchiveState
 
 ROOT = Path(__file__).resolve().parent
@@ -38,6 +38,24 @@ def main() -> int:
     p_fetch.add_argument("--workers", type=int, default=4, help="Parallel download workers (default: 4).")
     p_fetch.add_argument("--catalog-only", action="store_true", help="Only build/cache the item catalog.")
     p_fetch.add_argument("--no-progress", action="store_true", help="Disable live terminal progress bars.")
+
+    p_retry = sub.add_parser(
+        "retry-all",
+        help="Retry failed items across all completed_with_failures chunks, skipping permanent failures from logs.",
+    )
+    p_retry.add_argument("--workers", type=int, default=4, help="Parallel download workers (default: 4).")
+    p_retry.add_argument("--no-progress", action="store_true", help="Disable live terminal progress bars.")
+    p_retry.add_argument(
+        "--max-attempts",
+        type=int,
+        default=3,
+        help="Non-interrupt failed attempts in state/failed.jsonl before classifying as permanent (default: 3).",
+    )
+    p_retry.add_argument(
+        "--include-permanent",
+        action="store_true",
+        help="Force retry of items already classified as permanent failures.",
+    )
 
     p_off = sub.add_parser("mark-offloaded", help="Record a chunk as moved to persistent storage and clean staging.")
     p_off.add_argument("chunk_id", help="Milestone chunk ID.")
@@ -75,6 +93,16 @@ def main() -> int:
             catalog_only=args.catalog_only,
             workers=args.workers,
             show_progress=not args.no_progress,
+        )
+        return 0
+
+    if args.cmd == "retry-all":
+        retry_all_failures(
+            state,
+            workers=args.workers,
+            show_progress=not args.no_progress,
+            max_attempts=args.max_attempts,
+            include_permanent=args.include_permanent,
         )
         return 0
 

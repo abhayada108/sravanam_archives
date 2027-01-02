@@ -25,6 +25,7 @@ _GRAY = "\033[90m"
 STATUS_META = {
     "offloaded": ("OFFLOADED", _GREEN),
     "ready_to_offload": ("READY", _CYAN),
+    "completed_with_failures": ("PARTIAL", _YELLOW),
     "in_progress": ("ACTIVE", _YELLOW),
     "pending": ("PENDING", _GRAY),
 }
@@ -327,6 +328,7 @@ def render_status_dashboard(
 
     rows: list[dict[str, Any]] = []
     ready_list: list[dict[str, Any]] = []
+    partial_list: list[dict[str, Any]] = []
     active_details: list[str] = []
 
     total_chunks = len(chunks)
@@ -354,8 +356,10 @@ def render_status_dashboard(
                 active_details.append(f"{c['id']}: {p_cnt} in-flight file(s) ({fmt_bytes(p_bytes)} partial)")
         elif status == "ready_to_offload":
             ready_list.append(c)
+        elif status == "completed_with_failures":
+            partial_list.append(c)
 
-        is_done_chunk = status in ("ready_to_offload", "offloaded")
+        is_done_chunk = status in ("ready_to_offload", "completed_with_failures", "offloaded")
         if is_done_chunk:
             done_chunks += 1
         if total > 0:
@@ -366,11 +370,13 @@ def render_status_dashboard(
         sp = c["speaker"]
         sp_stats = by_speaker.setdefault(
             sp,
-            {"chunks_done": 0, "chunks_total": 0, "cat_done": 0, "cat_total": 0, "bytes": 0},
+            {"chunks_done": 0, "chunks_total": 0, "cat_done": 0, "cat_total": 0, "bytes": 0, "has_failures": 0},
         )
         sp_stats["chunks_total"] += 1
         if is_done_chunk:
             sp_stats["chunks_done"] += 1
+        if status == "completed_with_failures":
+            sp_stats["has_failures"] += 1
         sp_stats["cat_done"] += done
         sp_stats["cat_total"] += total
         sp_stats["bytes"] += staged_bytes
@@ -413,7 +419,7 @@ def render_status_dashboard(
                 st["chunks_total"],
                 width=18,
                 color=color,
-                fill_color=_GREEN if st["chunks_done"] == st["chunks_total"] else _YELLOW,
+                fill_color=_GREEN if (st["chunks_done"] == st["chunks_total"] and not st["has_failures"]) else _YELLOW,
             )
             cat_info = f"{st['cat_done']:,}/{st['cat_total']:,} files" if st["cat_total"] else "not yet cataloged"
             out.append(
@@ -468,6 +474,32 @@ def render_status_dashboard(
         for ad in active_details:
             out.append(f"  - {ad}")
 
+    if partial_list:
+        failure_history = state.load_failure_history()
+        out.append("")
+        out.append(_c("Completed with Failures (skipped by 'sync.py next'):", _BOLD + _YELLOW, color))
+        for c in partial_list:
+            stage_path = state.get_staging_dir(c["id"])
+            folder_name = stage_path.name
+            cat = state.load_catalog(c["id"])
+            if cat:
+                missing_keys = [it["item_key"] for it in cat["items"] if it["item_key"] not in completed_map]
+                retryable_keys, permanent_map = state.chunk_failure_breakdown(
+                    c["id"], missing_keys, history=failure_history
+                )
+                failed_cnt = len(missing_keys)
+                breakdown = f"{len(permanent_map)} permanent, {len(retryable_keys)} retryable"
+            else:
+                failed_cnt = max(c.get("failed_items", 0), max(0, c["total_audio_items"] - c["completed_items"]))
+                breakdown = "see state/failed.jsonl"
+            out.append(
+                f"  - {c['id']}: {c['completed_items']}/{c['total_audio_items']} downloaded, "
+                f"{failed_cnt} failed ({breakdown}, {fmt_bytes(c['staging_bytes'])})"
+            )
+            out.append(f"    Retry: ./sync.py fetch {c['id']}  (or ./sync.py retry-all)")
+            out.append(f"    Move : rsync -av --info=progress2 \"{stage_path}/\" \"/path/to/drive/{folder_name}/\"")
+            out.append(f"    Mark : ./sync.py mark-offloaded {c['id']} --dest \"/path/to/drive/{folder_name}\"")
+
     if ready_list:
         out.append("")
         out.append(_c("Ready to Offload:", _BOLD + _CYAN, color))
@@ -482,6 +514,11 @@ def render_status_dashboard(
     out.append("")
     if nxt:
         out.append(f"Next milestone: ./sync.py fetch {nxt['id']}  (or ./sync.py next)")
+    elif partial_list:
+        out.append(
+            f"All configured milestones attempted ({len(partial_list)} with failures — "
+            "run './sync.py fetch <chunk_id>' to retry)."
+        )
     else:
         out.append("All configured milestones have been downloaded/offloaded.")
 
