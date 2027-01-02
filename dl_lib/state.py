@@ -231,7 +231,7 @@ class ArchiveState:
             "description": m["description"],
             "params": m["params"],
             "est_size": m["est_size"],
-            "status": "pending",  # pending | in_progress | ready_to_offload | offloaded
+            "status": "pending",  # pending | in_progress | completed_with_failures | ready_to_offload | offloaded
             "catalog_complete": False,
             "total_audio_items": 0,
             "skipped_no_audio": 0,
@@ -270,6 +270,8 @@ class ArchiveState:
         raise KeyError(f"Unknown chunk '{chunk_id}'. Valid chunks: {valid}")
 
     def next_pending_chunk(self) -> dict[str, Any] | None:
+        # Intentionally skips 'completed_with_failures' so './sync.py next' advances;
+        # use './sync.py fetch <chunk_id>' to explicitly retry failed items.
         for status in ("in_progress", "pending"):
             for c in self.manifest["chunks"]:
                 if c["status"] == status:
@@ -296,6 +298,91 @@ class ArchiveState:
     def record_failed(self, rec: dict[str, Any]) -> None:
         with self._io_lock:
             append_jsonl(self.failed_path, rec)
+
+    def load_failure_history(self) -> dict[tuple[str, str], list[dict[str, Any]]]:
+        """Load failed.jsonl grouped by (chunk_id, item_key) in chronological log order."""
+        history: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        if not self.failed_path.exists():
+            return history
+        with open(self.failed_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                cid = rec.get("chunk_id")
+                key = rec.get("item_key")
+                if not cid or not key:
+                    continue
+                history.setdefault((cid, key), []).append(rec)
+        return history
+
+    @staticmethod
+    def is_interrupt_error(error: str) -> bool:
+        return "interrupted by user" in (error or "").lower()
+
+    @classmethod
+    def classify_failure_records(
+        cls,
+        records: list[dict[str, Any]],
+        max_attempts: int = 3,
+    ) -> tuple[bool, str, int]:
+        """Decide from failure logs whether an item is permanently failed.
+
+        Returns (is_permanent, reason, non_interrupt_count).
+        """
+        non_interrupt = [r for r in records if not cls.is_interrupt_error(str(r.get("error", "")))]
+        count = len(non_interrupt)
+        if count == 0:
+            return False, "interrupted only", 0
+        last_err = str(non_interrupt[-1].get("error", "")).strip()
+        lower = last_err.lower()
+        if count >= max(1, max_attempts):
+            if any(
+                tok in lower
+                for tok in (
+                    "video is unavailable",
+                    "video unavailable",
+                    "private video",
+                    "has been removed",
+                    "terminated",
+                    "http 404",
+                    "http 410",
+                )
+            ):
+                category = "unavailable/removed"
+            elif any(tok in lower for tok in ("sign in to confirm", "not a bot", "captcha")):
+                category = "blocked/sign-in required"
+            else:
+                category = "repeated failures"
+            short_err = last_err.replace("\n", " ")
+            if len(short_err) > 120:
+                short_err = short_err[:117] + "..."
+            return True, f"{category} after {count} failed attempts (last: {short_err})", count
+        return False, f"{count}/{max(1, max_attempts)} failed attempts", count
+
+    def chunk_failure_breakdown(
+        self,
+        chunk_id: str,
+        item_keys: list[str],
+        max_attempts: int = 3,
+        history: dict[tuple[str, str], list[dict[str, Any]]] | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
+        """Split a chunk's failed item keys into (retryable_keys, permanent_reasons)."""
+        hist = history if history is not None else self.load_failure_history()
+        retryable: list[str] = []
+        permanent: dict[str, str] = {}
+        for key in item_keys:
+            recs = hist.get((chunk_id, key), [])
+            is_perm, reason, _cnt = self.classify_failure_records(recs, max_attempts=max_attempts)
+            if is_perm:
+                permanent[key] = reason
+            else:
+                retryable.append(key)
+        return retryable, permanent
 
     def catalog_path(self, chunk_id: str) -> Path:
         return self.catalog_dir / f"{chunk_id}.json"

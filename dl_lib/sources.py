@@ -500,6 +500,8 @@ def fetch_milestone(
     catalog_only: bool = False,
     workers: int = 4,
     show_progress: bool = True,
+    skip_item_keys: set[str] | None = None,
+    attempt_source: str = "fetch",
 ) -> dict[str, Any]:
     install_signal_handlers()
     workers = max(1, workers)
@@ -522,6 +524,7 @@ def fetch_milestone(
             with open(log_file, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
 
+    prev_status = chunk["status"]
     log(f"=== Starting milestone '{chunk_id}' (workers={workers}): {chunk['description']} ===")
     chunk["status"] = "in_progress"
     chunk["updated_at"] = utc_now()
@@ -537,11 +540,15 @@ def fetch_milestone(
     else:
         raise ValueError(f"Unsupported source '{src}'")
 
+    chunk["catalog_complete"] = bool(cat["complete"])
     chunk["total_audio_items"] = len(cat["items"])
     chunk["skipped_no_audio"] = cat.get("skipped_no_audio", 0)
     state.save_manifest()
 
     if STOP_REQUESTED:
+        if prev_status == "completed_with_failures":
+            chunk["status"] = prev_status
+            state.save_manifest()
         log("Paused during cataloging. Re-run the same command to resume.")
         return chunk
 
@@ -570,7 +577,9 @@ def fetch_milestone(
             tls.yandex_client = cli
         return cli
 
-    # Pre-filter already completed or already fully present on disk before dispatching workers
+    # Pre-filter already completed, skipped permanent, or already fully present on disk before dispatching workers
+    skip_keys = skip_item_keys or set()
+    skipped_permanent_now = 0
     pending_items: list[dict[str, Any]] = []
     for item in cat["items"]:
         key = item["item_key"]
@@ -590,6 +599,9 @@ def fetch_milestone(
                 })
                 completed[key] = {"item_key": key, "size": dest.stat().st_size}
                 continue
+        if key in skip_keys:
+            skipped_permanent_now += 1
+            continue
         pending_items.append(item)
 
     if limit is not None:
@@ -696,6 +708,7 @@ def fetch_milestone(
                 "chunk_id": chunk_id,
                 "rel_path": item["rel_path"],
                 "error": err_msg,
+                "attempt_source": attempt_source,
                 "timestamp": utc_now(),
             })
 
@@ -716,9 +729,10 @@ def fetch_milestone(
     # Recompute chunk completion against permanent completed ledger
     done_in_chunk = sum(1 for it in cat["items"] if it["item_key"] in completed)
     file_count, total_bytes = state.compute_staging_stats(chunk_id)
+    remaining_failed = failed_now + skipped_permanent_now
 
     chunk["completed_items"] = done_in_chunk
-    chunk["failed_items"] = failed_now
+    chunk["failed_items"] = remaining_failed
     chunk["staging_bytes"] = total_bytes
     chunk["updated_at"] = utc_now()
 
@@ -727,7 +741,14 @@ def fetch_milestone(
         and not STOP_REQUESTED
         and limit is None
         and done_in_chunk == total
-        and failed_now == 0
+        and remaining_failed == 0
+    )
+    all_attempted_with_failures = (
+        cat["complete"]
+        and not STOP_REQUESTED
+        and limit is None
+        and remaining_failed > 0
+        and (done_in_chunk + remaining_failed) == total
     )
 
     if is_complete:
@@ -747,10 +768,36 @@ def fetch_milestone(
         )
         print("\n" + summary + "\n", flush=True)
         state.log_milestone(summary)
-    else:
-        chunk["status"] = "in_progress"
+    elif all_attempted_with_failures:
+        chunk["status"] = "completed_with_failures"
         state.save_manifest()
-        reason = "stopped by signal" if STOP_REQUESTED else ("--limit reached" if limit is not None else f"{failed_now} failures")
+        folder_name = stage_dir.name
+        perm_note = (
+            f" ({skipped_permanent_now} skipped as permanent)"
+            if skipped_permanent_now > 0
+            else ""
+        )
+        summary = (
+            f"[{utc_now()}] MILESTONE COMPLETED WITH FAILURES: {chunk_id} ({chunk['description']})\n"
+            f"  Status           : COMPLETED_WITH_FAILURES (skipped by './sync.py next')\n"
+            f"  Downloaded now   : {downloaded_now} files\n"
+            f"  Verified total   : {done_in_chunk}/{total} audio files (on disk: {file_count}, {fmt_bytes(total_bytes)})\n"
+            f"  Failed items     : {remaining_failed}{perm_note} (see state/failed.jsonl)\n"
+            f"  Retry failed     : ./sync.py fetch {chunk_id}\n"
+            f"  Next milestone   : ./sync.py next\n"
+            f"  Move to drive    : rsync -av --info=progress2 \"{stage_dir}/\" \"/path/to/drive/{folder_name}/\"\n"
+            f"  Then record it   : ./sync.py mark-offloaded {chunk_id} --dest \"/path/to/drive/{folder_name}\""
+        )
+        print("\n" + summary + "\n", flush=True)
+        state.log_milestone(summary)
+    else:
+        chunk["status"] = (
+            prev_status
+            if prev_status == "completed_with_failures" and (STOP_REQUESTED or limit is not None)
+            else "in_progress"
+        )
+        state.save_manifest()
+        reason = "stopped by signal" if STOP_REQUESTED else ("--limit reached" if limit is not None else f"{remaining_failed} failures")
         summary = (
             f"[{utc_now()}] MILESTONE PAUSED: {chunk_id} ({reason})\n"
             f"  Progress         : {done_in_chunk}/{total} audio files ({fmt_bytes(total_bytes)} staged)\n"
@@ -761,3 +808,155 @@ def fetch_milestone(
         state.log_milestone(summary)
 
     return chunk
+
+
+def retry_all_failures(
+    state: ArchiveState,
+    workers: int = 4,
+    show_progress: bool = True,
+    max_attempts: int = 3,
+    include_permanent: bool = False,
+) -> dict[str, Any]:
+    """Retry failed items across all completed_with_failures chunks using failure logs."""
+    install_signal_handlers()
+    retry_log = state.logs_dir / "retry-all.log"
+
+    def log_retry(msg: str) -> None:
+        line = f"[{utc_now()}] {msg}"
+        print(line, flush=True)
+        with open(retry_log, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    target_chunks = [c for c in state.manifest["chunks"] if c["status"] == "completed_with_failures"]
+    if not target_chunks:
+        log_retry("No chunks with status 'completed_with_failures' to retry.")
+        return {
+            "chunks_checked": 0,
+            "chunks_retried": 0,
+            "items_retried": 0,
+            "items_recovered": 0,
+            "items_failed": 0,
+            "items_permanent": 0,
+        }
+
+    log_retry(
+        f"=== Starting retry-all (chunks={len(target_chunks)}, workers={workers}, "
+        f"max_attempts={max_attempts}, include_permanent={include_permanent}) ==="
+    )
+
+    chunks_retried = 0
+    total_retried = 0
+    total_recovered = 0
+    total_failed_after = 0
+    total_permanent_skipped = 0
+
+    for chunk in target_chunks:
+        if STOP_REQUESTED:
+            log_retry("Stop requested — halting retry-all before remaining chunks.")
+            break
+
+        cid = chunk["id"]
+        cat = state.load_catalog(cid)
+        if not cat:
+            log_retry(f"[{cid}] SKIP: catalog file missing.")
+            continue
+
+        completed = state.load_completed_keys()
+        missing_keys = [it["item_key"] for it in cat["items"] if it["item_key"] not in completed]
+        if not missing_keys:
+            log_retry(f"[{cid}] All {len(cat['items'])} items are already completed; finalizing.")
+            fetch_milestone(
+                state,
+                cid,
+                workers=workers,
+                show_progress=show_progress,
+                attempt_source="retry_all",
+            )
+            chunks_retried += 1
+            continue
+
+        history = state.load_failure_history()
+        if include_permanent:
+            retryable_keys = missing_keys
+            permanent_map: dict[str, str] = {}
+        else:
+            retryable_keys, permanent_map = state.chunk_failure_breakdown(
+                cid, missing_keys, max_attempts=max_attempts, history=history
+            )
+
+        for pkey, reason in sorted(permanent_map.items()):
+            log_retry(f"[{cid}] PERMANENT SKIP {pkey}: {reason}")
+        total_permanent_skipped += len(permanent_map)
+
+        if not retryable_keys:
+            log_retry(
+                f"[{cid}] No retryable items left ({len(permanent_map)} permanent failure(s) skipped). "
+                "Use '--include-permanent' or './sync.py fetch "
+                f"{cid}' to force retry."
+            )
+            continue
+
+        chunks_retried += 1
+        before_done = sum(1 for it in cat["items"] if it["item_key"] in completed)
+        total_retried += len(retryable_keys)
+        log_retry(
+            f"[{cid}] Retrying {len(retryable_keys)} failed item(s) "
+            f"(skipping {len(permanent_map)} permanent)..."
+        )
+
+        fetch_milestone(
+            state,
+            cid,
+            workers=workers,
+            show_progress=show_progress,
+            skip_item_keys=set(permanent_map.keys()),
+            attempt_source="retry_all",
+        )
+
+        after_completed = state.load_completed_keys()
+        after_done = sum(1 for it in cat["items"] if it["item_key"] in after_completed)
+        recovered = max(0, after_done - before_done)
+        still_missing_retryable = [k for k in retryable_keys if k not in after_completed]
+        total_recovered += recovered
+        total_failed_after += len(still_missing_retryable)
+
+        post_history = state.load_failure_history()
+        newly_perm = 0
+        for skey in still_missing_retryable:
+            is_perm, reason, _cnt = state.classify_failure_records(
+                post_history.get((cid, skey), []), max_attempts=max_attempts
+            )
+            if is_perm:
+                newly_perm += 1
+                log_retry(f"[{cid}] NOW PERMANENT {skey}: {reason}")
+            else:
+                log_retry(f"[{cid}] STILL RETRYABLE {skey}: {reason}")
+
+        log_retry(
+            f"[{cid}] Done: recovered={recovered}, failed_again={len(still_missing_retryable)}, "
+            f"newly_permanent={newly_perm}, status={state.get_chunk(cid)['status']}"
+        )
+
+    summary = (
+        f"[{utc_now()}] RETRY-ALL SUMMARY\n"
+        f"  Chunks checked   : {len(target_chunks)}\n"
+        f"  Chunks retried   : {chunks_retried}\n"
+        f"  Items retried    : {total_retried}\n"
+        f"  Recovered        : {total_recovered}\n"
+        f"  Failed again     : {total_failed_after}\n"
+        f"  Skipped permanent: {total_permanent_skipped}\n"
+        f"  Retry log        : {retry_log}"
+    )
+    print("\n" + summary + "\n", flush=True)
+    with open(retry_log, "a", encoding="utf-8") as f:
+        f.write(summary + "\n\n")
+    state.log_milestone(summary)
+
+    return {
+        "chunks_checked": len(target_chunks),
+        "chunks_retried": chunks_retried,
+        "items_retried": total_retried,
+        "items_recovered": total_recovered,
+        "items_failed": total_failed_after,
+        "items_permanent": total_permanent_skipped,
+    }
